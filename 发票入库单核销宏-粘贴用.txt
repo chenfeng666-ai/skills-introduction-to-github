@@ -1,0 +1,1144 @@
+/* ============================================================================
+ * 数电发票 × 入库单  FIFO 核销宏（WPS 表格 JS 宏 / JSA）
+ * ----------------------------------------------------------------------------
+ * 功能：读取当前工作簿的【信息汇总表1】（发票明细）与【入库单明细】，
+ *   按 供货单位+商品名称+规格 分组、先进先出核销，生成 4 张结果表：
+ *   (1) 核销分配表（明细，含合计行）  (2) 按发票号汇总（一对多关联单全列示）
+ *   (3) 暂估清单（货到票未到）        (4) 多开票清单（票到货未到/多开）
+ *
+ * 运行：打开【全量发票&入库单.xlsx】→ 开发工具 → JS 宏 → 选 RunHexiao 运行
+ *       （或把本代码粘到宏编辑器，光标点进 RunHexiao 函数体内按 F5）
+ * 注意：宏无法保存在 .xlsx 里，长期使用请另存为 .xlsm
+ * ========================================================================== */
+
+/* ============================ 主入口 ============================ */
+function RunHexiao() {
+  var stage = "启动";
+  try { Application.StatusBar = "核销运行中..."; } catch (e) { }
+  say("开始运行核销程序...\n\n数据量大时约需数十秒，请耐心等待；若报错请把【统计日志】表最后一行发我。");
+
+  try {
+    stage = "准备";
+    var oldAlert = Application.DisplayAlerts, oldScreen = Application.ScreenUpdating;
+    try { Application.DisplayAlerts = false; Application.ScreenUpdating = false; } catch (e) { }
+    var wb = Application.ActiveWorkbook;
+
+    /* ---------- 1. 读取两张源表 ---------- */
+    stage = "读取【信息汇总表1】";
+    var detD = sheetData_(getSheet_(wb, CFG().DET_SHEET));
+    stage = "读取【入库单明细】";
+    var rkD = sheetData_(getSheet_(wb, CFG().RK_SHEET));
+
+    /* ---------- 2. 归集入库核销单元 ---------- */
+    stage = "归集入库单元";
+    var U = buildUnits_(rkD);            // [{sup,nm,sp,bill,date,qty,amt,code,unit,nmO,spO}]
+    var unitsByGroup = indexUnits_(U);   // "sup|nm|sp" -> [uid...]
+
+    /* ---------- 3. 归集发票物料行（含同票折扣并入） ---------- */
+    stage = "归集发票物料行";
+    var AI = buildItems_(detD, U);       // [{inv,sup,nm,sp,date,qty,amt,nmO,spO,mode,gkey}]
+    say("读取完成：入库单元 " + U.length + " 个，发票物料行 " + AI.length + " 行。\n开始匹配与核销...");
+
+    /* ---------- 4. 名称/规格匹配 ---------- */
+    stage = "物料匹配";
+    matchItems_(AI, U, unitsByGroup);
+
+    /* ---------- 5. FIFO 核销 + 红字冲销 ---------- */
+    stage = "FIFO 核销";
+    var S = fifo_(AI, U, unitsByGroup);  // {alloc,poolAmt,poolQty,itemAmt,itemQty}
+
+    /* ---------- 6. 生成四张结果表 ---------- */
+    stage = "生成结果表";
+    var F = buildResult_(AI, U, S);
+
+    stage = "写出【核销分配表】";
+    writeAlloc_(wb, F);
+    stage = "写出【按发票号汇总】";
+    writeInv_(wb, F);
+    stage = "写出【暂估清单】";
+    writeZG_(wb, F);
+    stage = "写出【多开票清单】";
+    writeDK_(wb, F);
+
+    try { Application.DisplayAlerts = oldAlert; Application.ScreenUpdating = oldScreen; } catch (e4) { }
+    say("核销完成\n\n" + F.report.join("\n") + "\n\n已生成：核销分配表、按发票号汇总、暂估清单、多开票清单（均含合计行）");
+  } catch (err) {
+    try { Application.DisplayAlerts = true; Application.ScreenUpdating = true; } catch (e2) { }
+    say("执行失败（阶段：" + stage + "）\n" + ((err && err.message) ? err.message : err));
+  } finally {
+    try { Application.StatusBar = false; } catch (e3) { }
+  }
+}
+
+/* ============================ 配置 ============================ */
+function CFG() {
+  return {
+    DET_SHEET: "信息汇总表1",
+    RK_SHEET: "入库单明细",
+    DET: { INV2: "数电发票号码", INV1: "发票号码", SUP: "销方名称", DATE: "开票日期",
+           CODE: "税收分类编码", NAME: "货物或应税劳务名称", SPEC: "规格型号",
+           QTY: "数量", AMT: "价税合计" },
+    RK: { BILL: "单据编号", DATE: "日期", SUP: "单位名称", NAME: "商品名称", SPEC: "商品规格",
+          CODE: "商品编号", UNIT: "包装单位", QTY: "数量", AMT: "含税金额" },
+    TOL_AMT: 0.05, TOL_QTY: 0.001
+  };
+}
+
+/* ===================== 名称/规格规范化（与核销引擎同口径） ===================== */
+function fw_(s) {  // 全角→半角 + NFKC 常见兼容字符（罗马数字、下标、度量单位）
+  var out = "";
+  var ROMAN = ["I", "II", "III", "IV", "V", "VI", "VII", "VIII", "IX", "X", "XI", "XII"];
+  var LOWER = ["i", "ii", "iii", "iv", "v", "vi", "vii", "viii", "ix", "x", "xi", "xii"];
+  var METRIC = { "\u2103": "°C", "\u338E": "mg", "\u338F": "kg", "\u3396": "ml", "\u33A1": "m2" };
+  for (var i = 0; i < s.length; i++) {
+    var c = s.charCodeAt(i), ch = s.charAt(i);
+    if (c === 0x3000) out += " ";
+    else if (c >= 0xFF01 && c <= 0xFF5E) out += String.fromCharCode(c - 0xFEE0);
+    else if (c >= 0x2160 && c <= 0x216B) out += ROMAN[c - 0x2160];
+    else if (c >= 0x2170 && c <= 0x217B) out += LOWER[c - 0x2170];
+    else if (c >= 0x2080 && c <= 0x2089) out += String.fromCharCode(c - 0x2080 + 48);
+    else if (METRIC[ch]) out += METRIC[ch];
+    else out += ch;
+  }
+  return out;
+}
+
+/* NFKC 规范化（罗马数字 Ⅱ→II、全角标点、下标数字、℃ 等），引擎不支持时退回全角转换 */
+function nfkc_(s) {
+  try {
+    if (typeof String.prototype.normalize === "function") return s.normalize("NFKC");
+  } catch (e) { }
+  return fw_(s);
+}
+
+function normName_(v) {
+  if (v === null || v === undefined) return "";
+  var s = nfkc_(String(v)).toUpperCase();
+  s = s.replace(/\s+/g, "");
+  return s;
+}
+
+function nameVariants_(s) {
+  var out = [];
+  if (s) out.push(s);
+  var nop = s.replace(/\([^)]*\)/g, "");
+  if (nop && out.indexOf(nop) < 0) out.push(nop);
+  if (s.indexOf("/") >= 0) {
+    var h = s.split("/")[0];
+    if (h && out.indexOf(h) < 0) out.push(h);
+  }
+  return out;
+}
+
+function unitChars_() { return "片粒袋支瓶丸包板贴枚个吸盒"; }
+
+function normSpec_(v) {
+  if (v === null || v === undefined) return "";
+  var x = nfkc_(String(v)).toUpperCase().replace(/\u3000/g, " ");
+  x = x.replace(/\s+/g, "");
+  x = x.replace(/\u00D7/g, "*").replace(/[Xx]/g, "*").replace(/\uFF0A/g, "*");
+  x = x.replace(/（/g, "(").replace(/）/g, ")");
+  x = x.replace(/\([^)]*\)/g, "");
+  x = x.replace(/小盒/g, "").replace(/中盒/g, "").replace(/大盒/g, "");
+  var re = new RegExp("[" + unitChars_() + "]", "g");
+  x = x.replace(re, "S");
+  x = x.replace(/S+\/S*/g, "S");
+  x = x.replace(/\*+/g, "*");
+  x = x.replace(/S\*/g, "*").replace(/\*S/g, "*");
+  x = x.replace(/[\.。,，、/]+$/, "");
+  while (x.length > 0 && x.charAt(0) === "*") x = x.substring(1);
+  while (x.length > 0 && x.charAt(x.length - 1) === "*") x = x.substring(0, x.length - 1);
+  return x;
+}
+
+function stripCat_(s) {
+  return String(s === null || s === undefined ? "" : s).replace(/^\*[^*]*\*/, "");
+}
+
+function nums_(s) {
+  return (String(s).match(/\d+(?:\.\d+)?/g) || []);
+}
+
+function numOk_(a, b) {
+  var na = nums_(a), nb = nums_(b);
+  if (!na.length || !nb.length) return true;
+  var sa = {}, sb = {}, i;
+  for (i = 0; i < na.length; i++) sa[na[i]] = 1;
+  for (i = 0; i < nb.length; i++) sb[nb[i]] = 1;
+  var sub1 = true, sub2 = true;
+  for (i = 0; i < na.length; i++) if (!sb[na[i]]) sub1 = false;
+  for (i = 0; i < nb.length; i++) if (!sa[nb[i]]) sub2 = false;
+  return sub1 || sub2;
+}
+
+function packTotal_(s) {
+  var toks = s.split("*"), prod = 1.0, hit = false;
+  for (var i = toks.length - 1; i >= 0; i--) {
+    var m = toks[i].match(/^(\d+(?:\.\d+)?)\D{0,2}$/);
+    if (m && parseFloat(m[1]) !== 0) { prod *= parseFloat(m[1]); hit = true; }
+    else break;
+  }
+  return hit ? prod : null;
+}
+
+/* difflib 风格相似度：递归最长匹配块 */
+function ratio_(a, b) {
+  if (!a.length && !b.length) return 1.0;
+  var m = matchLen_(a, b, 0, a.length, 0, b.length);
+  return 2.0 * m / (a.length + b.length);
+}
+function matchLen_(a, b, a1, a2, b1, b2) {
+  if (a1 >= a2 || b1 >= b2) return 0;
+  var best = 0, bi = a1, bj = b1, i, j, k;
+  for (i = a1; i < a2; i++) {
+    for (j = b1; j < b2; j++) {
+      if (a.charAt(i) === b.charAt(j)) {
+        for (k = 0; i + k < a2 && j + k < b2 && a.charAt(i + k) === b.charAt(j + k); k++) { }
+        if (k > best) { best = k; bi = i; bj = j; }
+      }
+    }
+  }
+  if (best === 0) return 0;
+  return best + matchLen_(a, b, a1, bi, b1, bj) + matchLen_(a, b, bi + best, a2, bj + best, b2);
+}
+
+function specScore_(a, b) {
+  if (a === b) return [4, "exact"];
+  if (!a || !b) return [1, "empty"];
+  if ((a.indexOf(b) >= 0 || b.indexOf(a) >= 0)) return numOk_(a, b) ? [3, "contain"] : [0, ""];
+  if (ratio_(a, b) >= 0.80 && numOk_(a, b)) return [2, "similar"];
+  var pa = packTotal_(a), pb = packTotal_(b);
+  if (pa !== null && pb !== null && Math.abs(pa - pb) < 1e-6) {
+    var la = a.replace(/[^A-Z]/g, ""), lb = b.replace(/[^A-Z]/g, "");
+    if (ratio_(la, lb) >= 0.75) return [2, "pack"];
+  }
+  return [0, ""];
+}
+
+/* Python round：按十进制正确舍入（toFixed 与 Python 对 double 的舍入一致） */
+function pyRound_(x, d) {
+  if (!isFinite(x)) return x;
+  var dd = d || 0;
+  if (Math.abs(x) >= 1e15) return x;
+  var s = x.toFixed(dd);
+  return parseFloat(s);
+}
+
+/* ===================== 数据归集 ===================== */
+function buildUnits_(rkD) {
+  var C = CFG().RK, c = {}, k;
+  for (k in C) c[k] = col_(rkD, [C[k]], CFG().RK_SHEET, true);
+  var map = {}, order = [], i;
+  for (i = 0; i < rkD.rows.length; i++) {
+    var r = rkD.rows[i];
+    var bill = s_(cell_(r, c.BILL));
+    if (bill === "") continue;
+    var sup = s_(cell_(r, c.SUP));
+    var nm = normName_(cell_(r, c.NAME));
+    var sp = normSpec_(cell_(r, c.SPEC));
+    var key = sup + "\u0001" + nm + "\u0002" + sp + "\u0003" + bill;
+    var g = map[key];
+    if (!g) {
+      g = { sup: sup, nm: nm, sp: sp, bill: bill, date: dateStr_(cell_(r, c.DATE)),
+            qty: 0, amt: 0, code: s_(cell_(r, c.CODE)), unit: s_(cell_(r, c.UNIT)),
+            nmO: s_(cell_(r, c.NAME)), spO: s_(cell_(r, c.SPEC)) };
+      map[key] = g; order.push(g);
+    }
+    g.qty += n_(cell_(r, c.QTY));
+    g.amt += n_(cell_(r, c.AMT));
+    var dt = dateStr_(cell_(r, c.DATE));
+    if (dt && (!g.date || dt < g.date)) g.date = dt;
+  }
+  /* 与 pandas 口径一致：先按组键字典序、再按 (组键, 日期, 单据) 稳定排序 */
+  order.sort(function (a, b) {
+    if (a.sup !== b.sup) return a.sup < b.sup ? -1 : 1;
+    if (a.nm !== b.nm) return a.nm < b.nm ? -1 : 1;
+    if (a.sp !== b.sp) return a.sp < b.sp ? -1 : 1;
+    return a.bill < b.bill ? -1 : (a.bill > b.bill ? 1 : 0);
+  });
+  order.sort(function (a, b) {
+    if (a.sup !== b.sup) return a.sup < b.sup ? -1 : 1;
+    if (a.nm !== b.nm) return a.nm < b.nm ? -1 : 1;
+    if (a.sp !== b.sp) return a.sp < b.sp ? -1 : 1;
+    if (a.date !== b.date) return a.date < b.date ? -1 : 1;
+    return a.bill < b.bill ? -1 : (a.bill > b.bill ? 1 : 0);
+  });
+  return order;
+}
+
+function indexUnits_(U) {
+  var m = {}, i;
+  for (i = 0; i < U.length; i++) {
+    var k = U[i].sup + "\u0001" + U[i].nm + "\u0002" + U[i].sp;
+    if (!m[k]) m[k] = [];
+    m[k].push(i);
+  }
+  return m;
+}
+
+function buildItems_(detD, U) {
+  var C = CFG().DET, c = {}, k;
+  for (k in C) c[k] = col_(detD, [C[k]], CFG().DET_SHEET, true);
+  var supSet = {}, i;
+  for (i = 0; i < U.length; i++) if (U[i].sup !== "") supSet[U[i].sup] = 1;
+
+  var rows = [];
+  for (i = 0; i < detD.rows.length; i++) {
+    var r = detD.rows[i];
+    var sup = s_(cell_(r, c.SUP));
+    var code = s_(cell_(r, c.CODE));
+    var nm = normName_(stripCat_(cell_(r, c.NAME)));
+    var amt = n_(cell_(r, c.AMT));
+    if (code.charAt(0) !== "1") continue;               // 非货物类不核销
+    if (!supSet[sup]) continue;                          // 供货方无入库记录
+    if (nm === "") continue;
+    var inv2 = s_(cell_(r, c.INV2)), inv1 = s_(cell_(r, c.INV1));
+    var inv = (inv2 === "" || inv2 === "--" || inv2 === "nan" || inv2 === "None") ? inv1 : inv2;
+    rows.push({ inv: inv, sup: sup, nm: nm, sp: normSpec_(cell_(r, c.SPEC)),
+                date: dateStr_(cell_(r, c.DATE)), qty: n_(cell_(r, c.QTY)), amt: amt,
+                nmO: s_(cell_(r, c.NAME)), spO: s_(cell_(r, c.SPEC)),
+                discAmt: 0, discRows: 0 });
+  }
+
+  /* 同票负数行 = 折扣行，并入同票同品名最大正数行（按并入前快照选目标） */
+  var byInv = {}, invOrder = [], i2;
+  for (i = 0; i < rows.length; i++) {
+    var iv = rows[i].inv;
+    if (!byInv[iv]) { byInv[iv] = []; invOrder.push(iv); }
+    byInv[iv].push(i);
+  }
+  var dropped = {};
+  for (i = 0; i < invOrder.length; i++) {
+    var g = byInv[invOrder[i]];
+    var posr = [], snap = [], j;
+    for (j = 0; j < g.length; j++) {
+      if (rows[g[j]].amt > 0) { posr.push(g[j]); snap.push(rows[g[j]].amt); }
+    }
+    if (!posr.length) continue;
+    for (j = 0; j < g.length; j++) {
+      var ri = g[j], row = rows[ri];
+      if (row.amt >= 0) continue;
+      var cand = [], t;
+      for (t = 0; t < posr.length; t++) if (rows[posr[t]].nm === row.nm) cand.push(t);
+      if (!cand.length) {
+        var negVars = nameVariants_(row.nm);
+        for (t = 0; t < posr.length; t++) {
+          var pv = nameVariants_(rows[posr[t]].nm), hit = false, v;
+          for (v = 0; v < pv.length; v++) if (negVars.indexOf(pv[v]) >= 0) hit = true;
+          if (hit) cand.push(t);
+        }
+      }
+      if (!cand.length) continue;
+      var best = cand[0], bq = snap[cand[0]];
+      for (t = 1; t < cand.length; t++) if (snap[cand[t]] > bq) { bq = snap[cand[t]]; best = cand[t]; }
+      var tgt = posr[best];
+      rows[tgt].amt = pyRound_(rows[tgt].amt + row.amt, 2);
+      rows[tgt].qty += row.qty;
+      /* 入库单按原价（无折扣），发票净额已扣折让，必须留下折让额与行数供对账 */
+      rows[tgt].discAmt = pyRound_((rows[tgt].discAmt || 0) - row.amt, 2);
+      rows[tgt].discRows = (rows[tgt].discRows || 0) + 1;
+      dropped[ri] = 1;
+    }
+  }
+
+  /* 归集为 发票+供货方+品名+规格 行 */
+  var map = {}, order = [], key;
+  for (i = 0; i < rows.length; i++) {
+    if (dropped[i]) continue;
+    var rr = rows[i];
+    key = rr.inv + "\u0001" + rr.sup + "\u0002" + rr.nm + "\u0003" + rr.sp;
+    var g2 = map[key];
+    if (!g2) {
+      g2 = { inv: rr.inv, sup: rr.sup, nm: rr.nm, sp: rr.sp, date: rr.date,
+             qty: 0, amt: 0, discAmt: 0, discRows: 0, nmO: rr.nmO, spO: rr.spO };
+      map[key] = g2; order.push(g2);
+    }
+    g2.qty += rr.qty;
+    g2.amt += rr.amt;
+    g2.discAmt = pyRound_(g2.discAmt + (rr.discAmt || 0), 2);
+    g2.discRows += (rr.discRows || 0);
+    if (rr.date && (!g2.date || rr.date < g2.date)) g2.date = rr.date;
+  }
+  /* 与 pandas 口径一致：先按组键 (inv,sup,nm,sp) 字典序、再按 (date,inv) 稳定排序 */
+  order.sort(function (a, b) {
+    if (a.inv !== b.inv) return a.inv < b.inv ? -1 : 1;
+    if (a.sup !== b.sup) return a.sup < b.sup ? -1 : 1;
+    if (a.nm !== b.nm) return a.nm < b.nm ? -1 : 1;
+    return a.sp < b.sp ? -1 : (a.sp > b.sp ? 1 : 0);
+  });
+  order.sort(function (a, b) {
+    if (a.date !== b.date) return a.date < b.date ? -1 : 1;
+    return a.inv < b.inv ? -1 : (a.inv > b.inv ? 1 : 0);
+  });
+  return order;
+}
+
+function matchItems_(AI, U, unitsByGroup) {
+  /* 同供货方+名称(含变体) 的入库组候选表 */
+  var bySupName = {}, i, j;
+  for (i = 0; i < U.length; i++) {
+    var vs = nameVariants_(U[i].nm);
+    for (j = 0; j < vs.length; j++) {
+      var k = U[i].sup + "\u0001" + vs[j];
+      if (!bySupName[k]) bySupName[k] = [];
+      var dup = false, t;
+      for (t = 0; t < bySupName[k].length; t++) {
+        if (bySupName[k][t].nm === U[i].nm && bySupName[k][t].sp === U[i].sp) { dup = true; break; }
+      }
+      if (!dup) bySupName[k].push(U[i]);
+    }
+  }
+  for (i = 0; i < AI.length; i++) {
+    var it = AI[i];
+    var vars = nameVariants_(it.nm), cands = [], t, v;
+    for (v = 0; v < vars.length; v++) {
+      var lst = bySupName[it.sup + "\u0001" + vars[v]] || [];
+      for (t = 0; t < lst.length; t++) {
+        var d2 = false, q;
+        for (q = 0; q < cands.length; q++) {
+          if (cands[q] === lst[t]) { d2 = true; break; }
+        }
+        if (!d2) cands.push(lst[t]);
+      }
+    }
+    var res = findGroup_(it, cands);
+    it.mode = res.mode;
+    if (res.g) it.gkey = res.g.sup + "\u0001" + res.g.nm + "\u0002" + res.g.sp;
+    else it.gkey = it.sup + "\u0001" + it.nm + "\u0002" + it.sp;
+  }
+}
+
+function findGroup_(it, cands) {
+  if (!cands.length) return { g: null, mode: "无入库匹配" };
+  var scored = [], i;
+  for (i = 0; i < cands.length; i++) {
+    var k = cands[i];
+    var ss = specScore_(it.sp, k.sp);
+    scored.push([(k.nm === it.nm ? 4 : 3), ss[0], ss[1], k]);
+  }
+  var ok = [];
+  for (i = 0; i < scored.length; i++) if (scored[i][1] >= 2) ok.push(scored[i]);
+  if (ok.length) {
+    var best = ok[0], bi = 0;
+    for (i = 1; i < ok.length; i++) {
+      var a = ok[i], cur = ok[bi];
+      var ka = [a[1], a[0], -String(a[3].sp || "").length];
+      var kb = [cur[1], cur[0], -String(cur[3].sp || "").length];
+      if (ka[0] > kb[0] || (ka[0] === kb[0] && (ka[1] > kb[1] || (ka[1] === kb[1] && ka[2] > kb[2])))) bi = i;
+    }
+    var b = ok[bi], nmSc = b[0], spSc = b[1], tag = b[2], kk = b[3], mode;
+    if (spSc === 4 && nmSc === 4) mode = "精确";
+    else if (tag === "pack") mode = (nmSc === 4) ? "规格等价(包装数)" : "名称模糊+规格等价";
+    else if (nmSc === 4) mode = "规格模糊";
+    else if (spSc === 4) mode = "名称模糊";
+    else mode = "名称模糊+规格模糊";
+    return { g: kk, mode: mode };
+  }
+  var same = [];
+  for (i = 0; i < scored.length; i++) if (scored[i][0] === 4) same.push(scored[i]);
+  if (same.length) {
+    var uniq = {}, uarr = [];
+    for (i = 0; i < same.length; i++) {
+      var sp = same[i][3].sp;
+      if (!uniq[sp]) { uniq[sp] = 1; uarr.push(sp); }
+    }
+    if (uarr.length === 1 && numOk_(it.sp, uarr[0])) return { g: same[0][3], mode: "规格唯一推定" };
+    return { g: null, mode: "规格冲突" };
+  }
+  return { g: null, mode: "无入库匹配" };
+}
+
+/* ===================== FIFO 核销 + 红字冲销 ===================== */
+function fifo_(AI, U, unitsByGroup) {
+  var T = CFG(), TOL_AMT = T.TOL_AMT, TOL_QTY = T.TOL_QTY;
+  var n = U.length;
+  var poolQty = [], poolAmt = [], origQty = [], origAmt = [], i;
+  for (i = 0; i < n; i++) { poolQty.push(U[i].qty); poolAmt.push(U[i].amt); origQty.push(U[i].qty); origAmt.push(U[i].amt); }
+
+  var itemsByGroup = {}, groupOrder = [];
+  for (i = 0; i < AI.length; i++) {
+    var gk = AI[i].gkey;
+    if (!itemsByGroup[gk]) { itemsByGroup[gk] = []; groupOrder.push(gk); }
+    itemsByGroup[gk].push(i);
+  }
+  var alloc = [], byGroupIdx = {};
+
+  for (var gi = 0; gi < groupOrder.length; gi++) {
+    var gkey = groupOrder[gi];
+    var idxs = itemsByGroup[gkey];
+    var uids = unitsByGroup[gkey] || [];
+    if (!byGroupIdx[gkey]) byGroupIdx[gkey] = [];
+    var pos = [], neg = [];
+    for (i = 0; i < idxs.length; i++) (AI[idxs[i]].amt > 0 ? pos : neg).push(idxs[i]);
+    var byDate = function (x, y) {
+      if (AI[x].date !== AI[y].date) return AI[x].date < AI[y].date ? -1 : 1;
+      return AI[x].inv < AI[y].inv ? -1 : (AI[x].inv > AI[y].inv ? 1 : 0);
+    };
+    pos.sort(byDate); neg.sort(byDate);
+
+    for (var p = 0; p < pos.length; p++) {
+      var ii = pos[p];
+      var iq = AI[ii].qty, ia = AI[ii].amt;
+      for (var u = 0; u < uids.length; u++) {
+        var uid = uids[u];
+        while (iq > TOL_QTY && ia > 0.005 && (poolQty[uid] > TOL_QTY || poolAmt[uid] > 0.005)) {
+          var uq = poolQty[uid], ua = poolAmt[uid];
+          var qTake = Math.min(iq, uq);
+          if (qTake <= TOL_QTY) break;
+          var closing = (qTake >= iq - TOL_QTY) || (qTake >= uq - TOL_QTY);
+          var aTake = closing ? Math.min(ia, ua) : ia * qTake / iq;
+          aTake = pyRound_(aTake, 2);
+          aTake = Math.max(0, Math.min(aTake, ia, ua));
+          poolQty[uid] -= qTake;
+          poolAmt[uid] -= aTake;
+          iq -= qTake;
+          ia = pyRound_(ia - aTake, 2);
+          if (iq <= TOL_QTY) iq = 0;
+          alloc.push({ item: ii, uid: uid, qty: qTake, amt: aTake, kind: "正常核销" });
+          byGroupIdx[gkey].push(alloc.length - 1);
+        }
+        if (poolQty[uid] <= TOL_QTY) poolQty[uid] = 0;
+        if (Math.abs(poolAmt[uid]) <= 0.005) poolAmt[uid] = 0;
+      }
+    }
+    /* 红字：倒序冲销本组最近核销记录 */
+    for (var ng = 0; ng < neg.length; ng++) {
+      var ni = neg[ng];
+      var needA = Math.abs(AI[ni].amt), rq = Math.abs(AI[ni].qty);
+      var lst = byGroupIdx[gkey];
+      for (var r2 = lst.length - 1; r2 >= 0; r2--) {
+        if (needA <= 0.005) break;
+        var rec = alloc[lst[r2]];
+        if (rec.amt <= 0.005) continue;
+        var aCut = Math.min(needA, rec.amt);
+        var qCut = 0;
+        if (rec.qty > TOL_QTY && rq > TOL_QTY) {
+          qCut = Math.min(rq, rec.qty, rec.qty * aCut / rec.amt);
+          qCut = pyRound_(qCut, 4);
+        }
+        rec.amt = pyRound_(rec.amt - aCut, 2);
+        rec.qty = pyRound_(rec.qty - qCut, 4);
+        needA = pyRound_(needA - aCut, 2);
+        rq = Math.max(0, rq - qCut);
+        alloc.push({ item: ni, uid: rec.uid, qty: -qCut, amt: -aCut, kind: "红冲冲销" });
+      }
+    }
+  }
+
+  /* 以核销明细为准重算池（与引擎一致） */
+  var consA = {}, consQ = {}, itemAmt = {}, itemQty = {};
+  for (i = 0; i < alloc.length; i++) {
+    var a2 = alloc[i];
+    consA[a2.uid] = (consA[a2.uid] || 0) + a2.amt;
+    consQ[a2.uid] = (consQ[a2.uid] || 0) + a2.qty;
+    itemAmt[a2.item] = (itemAmt[a2.item] || 0) + a2.amt;
+    itemQty[a2.item] = (itemQty[a2.item] || 0) + a2.qty;
+  }
+  for (i = 0; i < n; i++) {
+    poolAmt[i] = pyRound_(origAmt[i] - (consA[i] || 0), 2);
+    poolQty[i] = pyRound_(origQty[i] - (consQ[i] || 0), 4);
+  }
+  return { alloc: alloc, poolAmt: poolAmt, poolQty: poolQty, itemAmt: itemAmt, itemQty: itemQty };
+}
+
+/* ===================== 结果装配 ===================== */
+/* 折扣标记：同票负数行已并入正数行，入库单按原价，故须标明折让额与折前金额 */
+function discTag_(it) {
+  if (it.amt <= 0) return "红字发票";
+  var n = it.discRows || 0, d = it.discAmt || 0;
+  if (n === 0 || Math.abs(d) <= 0.005) return "无折扣";
+  return "含折扣（" + n + "行并入）";
+}
+function invDiscTag_(g) {
+  if (g.amt <= 0) return "红字发票";
+  var n = g.discRows || 0, d = g.discAmt || 0;
+  if (n === 0 || Math.abs(d) <= 0.005) return "无折扣";
+  return "含折扣（" + n + "行并入）";
+}
+function discAmt_(it) { return pyRound_(it.discAmt || 0, 2); }
+
+function buildResult_(AI, U, S) {
+  var TOL_AMT = CFG().TOL_AMT, TOL_QTY = CFG().TOL_QTY;
+  var alloc = S.alloc, itemAmt = S.itemAmt, itemQty = S.itemQty;
+  var i;
+
+  /* 每个入库单元：是否整单核销（与暂估清单互补）、被几张发票核销 */
+  var unitInv = {}, unitFull = {}, unitInvN = {}, k2;
+  for (i = 0; i < alloc.length; i++) {
+    var au = alloc[i];
+    if (!unitInv[au.uid]) unitInv[au.uid] = {};
+    unitInv[au.uid][AI[au.item].inv] = 1;
+  }
+  for (i = 0; i < U.length; i++) {
+    var cntInv = 0, invs = unitInv[i] || {};
+    for (k2 in invs) if (Object.prototype.hasOwnProperty.call(invs, k2)) cntInv++;
+    unitInvN[i] = cntInv;
+    unitFull[i] = (Math.abs(S.poolAmt[i]) <= TOL_AMT) ? "整单核销" : "部分核销";
+  }
+
+  /* 发票行状态 */
+  var stat = {}, leftAmt = {};
+  for (i = 0; i < AI.length; i++) {
+    var invAmt = AI[i].amt, q = AI[i].qty;
+    var la = pyRound_(invAmt - (itemAmt[i] || 0), 2);
+    var lq = pyRound_(q - (itemQty[i] || 0), 4);
+    leftAmt[i] = la;
+    var st;
+    if (invAmt <= 0) st = (Math.abs(la) > TOL_AMT) ? "红字未冲销" : "红字已冲销";
+    else if (Math.abs(la) <= TOL_AMT && Math.abs(lq) <= TOL_QTY) st = "已核销";
+    else if (Math.abs(lq) <= TOL_QTY) st = "异常差异，人工核对";
+    else if ((itemAmt[i] || 0) > TOL_AMT) st = "部分核销";
+    else st = "未核销";
+    stat[i] = st;
+  }
+  var flag = function (i) {
+    var st = stat[i];
+    if (st === "已核销" || st === "红字已冲销") return "无差异";
+    return (Math.abs(leftAmt[i]) <= TOL_AMT) ? "尾差，正常" : "异常差异，人工核对";
+  };
+
+  /* 核销分配表（按入库日期排序） */
+  var sorted = alloc.slice(0);
+  sorted.sort(function (a, b) {
+    var ua = U[a.uid], ub = U[b.uid];
+    if (ua.date !== ub.date) return ua.date < ub.date ? -1 : 1;
+    if (ua.bill !== ub.bill) return ua.bill < ub.bill ? -1 : 1;
+    if (ua.nmO !== ub.nmO) return ua.nmO < ub.nmO ? -1 : 1;
+    var sa = ua.spO || "", sb2 = ub.spO || "";
+    if (sa !== sb2) return sa < sb2 ? -1 : 1;
+    var ia = AI[a.item], ib = AI[b.item];
+    if (ia.date !== ib.date) return ia.date < ib.date ? -1 : 1;
+    return ia.inv < ib.inv ? -1 : (ia.inv > ib.inv ? 1 : 0);
+  });
+  var cumI = {}, cumU = {}, rowsR = [];
+  var origAmtA = [];
+  for (i = 0; i < U.length; i++) origAmtA.push(U[i].amt);
+  for (i = 0; i < sorted.length; i++) {
+    var r3 = sorted[i], it2 = AI[r3.item], uu = U[r3.uid];
+    if (Math.abs(r3.amt) < 0.005 && Math.abs(r3.qty) < TOL_QTY) continue;
+    cumI[r3.item] = (cumI[r3.item] || 0) + r3.amt;
+    cumU[r3.uid] = (cumU[r3.uid] || 0) + r3.amt;
+    var finv = pyRound_(it2.amt - cumI[r3.item], 2);
+    if (Math.abs(finv) <= 0.004) finv = 0;
+    rowsR.push([it2.inv, uu.bill, uu.nmO, uu.spO || "",
+                pyRound_(r3.qty, 4), pyRound_(r3.amt, 2),
+                pyRound_(origAmtA[r3.uid] - cumU[r3.uid], 2), finv,
+                stat[r3.item], flag(r3.item), r3.kind, it2.mode, it2.sup, it2.date, uu.date,
+                discTag_(it2), discAmt_(it2), unitFull[r3.uid], unitInvN[r3.uid] || 0]);
+  }
+
+  /* 暂估清单 */
+  var rowsZ = [];
+  for (i = 0; i < U.length; i++) {
+    var rem = pyRound_(S.poolAmt[i], 2);
+    if (rem <= TOL_AMT) continue;
+    var doneA = pyRound_(U[i].amt - rem, 2);
+    var remQ = pyRound_(S.poolQty[i], 4);
+    var doneQ = pyRound_(U[i].qty - remQ, 4);
+    var qtyDone = Math.abs(remQ) <= TOL_QTY;
+    var zst, zflag;
+    if (qtyDone && Math.abs(doneA) > TOL_AMT) { zst = "数量已核销，金额待核（单价差异）"; zflag = "异常差异，人工核对"; }
+    else if (Math.abs(doneA) <= TOL_AMT) { zst = "未核销（货到票未到）"; zflag = "—"; }
+    else { zst = "部分核销（货到票未到）"; zflag = "—"; }
+    rowsZ.push([U[i].bill, U[i].sup, U[i].nmO, U[i].spO || "", U[i].date,
+                U[i].qty, U[i].amt, doneQ, doneA, rem,
+                (U[i].amt > 0 ? doneA / U[i].amt : 0), zst, zflag, U[i].code,
+                "入库原价（未计折扣）"]);
+  }
+  rowsZ.sort(function (a, b) {
+    if (a[4] !== b[4]) return a[4] < b[4] ? -1 : 1;
+    if (a[0] !== b[0]) return a[0] < b[0] ? -1 : 1;
+    return a[2] < b[2] ? -1 : (a[2] > b[2] ? 1 : 0);
+  });
+
+  /* 多开票清单 */
+  var rowsD = [];
+  for (i = 0; i < AI.length; i++) {
+    var it3 = AI[i];
+    if (it3.amt <= 0) continue;
+    var la2 = leftAmt[i];
+    if (la2 <= TOL_AMT) continue;
+    var st2 = stat[i];
+    var note = { "部分核销": "入库不足：票到货未至，剩余待后续入库核销",
+                 "未核销": "票到货未至/多开票，无入库可核销",
+                 "异常差异，人工核对": "数量已核销但金额差异超0.05元" }[st2] || "待核";
+    var mm = it3.mode;
+    if (mm === "无入库匹配") note += "；该供货单位无同名物料入库记录";
+    else if (mm === "规格冲突") note += "；同名物料入库规格不一致";
+    rowsD.push([it3.inv, it3.sup, stripCat_(it3.nmO), it3.spO || "", it3.date,
+                it3.qty, it3.amt, pyRound_(itemQty[i] || 0, 4), pyRound_(itemAmt[i] || 0, 2),
+                pyRound_(la2, 2), (it3.amt > 0 ? (itemAmt[i] || 0) / it3.amt : 0),
+                st2, mm, note, discTag_(it3), discAmt_(it3)]);
+  }
+  rowsD.sort(function (a, b) {
+    if (a[4] !== b[4]) return a[4] < b[4] ? -1 : 1;
+    return a[0] < b[0] ? -1 : (a[0] > b[0] ? 1 : 0);
+  });
+
+  /* 按发票号汇总 */
+  var invMap = {}, invOrder2 = [];
+  for (i = 0; i < AI.length; i++) {
+    var it4 = AI[i];
+    if (!invMap[it4.inv]) {
+      invMap[it4.inv] = { inv: it4.inv, sup: it4.sup, date: it4.date, amt: 0, n: 0,
+                          discAmt: 0, discRows: 0 };
+      invOrder2.push(it4.inv);
+    }
+    var g4 = invMap[it4.inv];
+    g4.amt += it4.amt; g4.n++;
+    g4.discAmt = pyRound_(g4.discAmt + (it4.discAmt || 0), 2);
+    g4.discRows += (it4.discRows || 0);
+    if (it4.date && (!g4.date || it4.date < g4.date)) g4.date = it4.date;
+  }
+  var doneByInv = {}, ordByInv = {}, matByInv = {}, seenMat = {}, flagByInv = {}, scopeByInv = {};
+  for (i = 0; i < rowsR.length; i++) {
+    var rr2 = rowsR[i];
+    doneByInv[rr2[0]] = pyRound_((doneByInv[rr2[0]] || 0) + rr2[5], 2);
+    if (!ordByInv[rr2[0]]) ordByInv[rr2[0]] = [];
+    if (ordByInv[rr2[0]].indexOf(rr2[1]) < 0) ordByInv[rr2[0]].push(rr2[1]);
+    if (!scopeByInv[rr2[0]]) scopeByInv[rr2[0]] = {};
+    scopeByInv[rr2[0]][rr2[17]] = 1;
+    var mk = rr2[0] + "\u0001" + rr2[2] + "\u0002" + rr2[3];
+    if (!seenMat[mk]) { seenMat[mk] = 1; matByInv[rr2[0]] = (matByInv[rr2[0]] || 0) + 1; }
+    if (rr2[9] === "异常差异，人工核对") flagByInv[rr2[0]] = "异常差异，人工核对";
+    else if (rr2[9] === "尾差，正常" && flagByInv[rr2[0]] !== "异常差异，人工核对") flagByInv[rr2[0]] = "尾差，正常";
+  }
+  var rowsI = [];
+  for (i = 0; i < invOrder2.length; i++) {
+    var iv2 = invOrder2[i], g5 = invMap[iv2];
+    var dg = doneByInv[iv2] || 0;
+    var left = pyRound_(g5.amt - dg, 2);
+    var orders = ordByInv[iv2] || [];
+    var sc = scopeByInv[iv2] || {};
+    var scopeTxt = !orders.length ? "未关联入库单"
+      : (sc["部分核销"] && sc["整单核销"]) ? "整单+部分混合"
+      : sc["部分核销"] ? "含部分核销" : "全部整单";
+    var ist;
+    if (g5.amt <= 0) ist = (Math.abs(left) <= TOL_AMT) ? "红字已全额冲销" : "红字未全额冲销";
+    else if (Math.abs(left) <= TOL_AMT) ist = "已核销";
+    else if (dg > TOL_AMT) ist = "部分核销";
+    else ist = "未核销";
+    rowsI.push([iv2, g5.sup, g5.date, pyRound_(g5.amt, 2), dg, left, ist,
+                orders.length, orders.length ? orders.join("、") : "（无）",
+                matByInv[iv2] || 0, g5.n, flagByInv[iv2] || "—",
+                orders.length ? ("一票对" + orders.length + "单") : "未关联入库单",
+                invDiscTag_(g5), pyRound_(g5.discAmt, 2),
+                pyRound_(g5.amt + g5.discAmt, 2), scopeTxt]);
+  }
+  rowsI.sort(function (a, b) {
+    if (a[2] !== b[2]) return a[2] < b[2] ? -1 : 1;
+    return a[0] < b[0] ? -1 : (a[0] > b[0] ? 1 : 0);
+  });
+
+  /* 汇总报告 */
+  var done = 0, zgAmt = 0, dkAmt = 0, redLeft = 0, iOne = 0, iMany = 0, iNone = 0, abn = 0, tail = 0;
+  for (i = 0; i < rowsR.length; i++) { done += rowsR[i][5]; if (rowsR[i][9] === "异常差异，人工核对") abn++; if (rowsR[i][9] === "尾差，正常") tail++; }
+  for (i = 0; i < rowsZ.length; i++) zgAmt += rowsZ[i][9];
+  for (i = 0; i < rowsD.length; i++) dkAmt += rowsD[i][9];
+  for (i = 0; i < AI.length; i++) if (AI[i].amt <= 0) redLeft += leftAmt[i];
+  for (i = 0; i < rowsI.length; i++) {
+    if (rowsI[i][7] === 1) iOne++;
+    else if (rowsI[i][7] > 1) iMany++;
+    else iNone++;
+  }
+  var totIn = 0, totInv = 0;
+  for (i = 0; i < U.length; i++) totIn += U[i].amt;
+  for (i = 0; i < AI.length; i++) totInv += AI[i].amt;
+  var modes = {}, modeArr = [];
+  for (i = 0; i < AI.length; i++) {
+    var mo = AI[i].mode;
+    if (!modes[mo]) { modes[mo] = 0; modeArr.push(mo); }
+    modes[mo]++;
+  }
+  modeArr.sort();
+  var modeTxt = [];
+  for (i = 0; i < modeArr.length; i++) modeTxt.push(modeArr[i] + "=" + modes[modeArr[i]]);
+  var discInvN = 0, discAmtTot = 0;
+  for (i = 0; i < invOrder2.length; i++) {
+    var gd = invMap[invOrder2[i]];
+    if ((gd.discRows || 0) > 0) { discInvN++; discAmtTot += gd.discAmt; }
+  }
+  var report = [
+    "入库单含税总额　" + fmt2_(totIn),
+    "发票含税总额　" + fmt2_(totInv),
+    "已核销金额　" + fmt2_(done) + "（" + rowsR.length + " 条记录）",
+    "暂估余额（货到票未到）　" + fmt2_(zgAmt) + "（" + rowsZ.length + " 个单元）",
+    "多开票余额（票到货未到/多开）　" + fmt2_(dkAmt) + "（" + rowsD.length + " 行）",
+    "红字发票未冲销余额　" + fmt2_(redLeft),
+    "发票关联：一票一单 " + iOne + " 张，一票多单 " + iMany + " 张，未关联 " + iNone + " 张",
+    "异常差异 " + abn + " 条，尾差 " + tail + " 条（详见分配表标色行）",
+    "含折扣发票 " + discInvN + " 张，折让额合计 " + fmt2_(discAmtTot) + " 元（入库单按原价，未计折扣）",
+    "匹配分布：" + modeTxt.join("，")
+  ];
+  return { rowsR: rowsR, rowsZ: rowsZ, rowsD: rowsD, rowsI: rowsI, report: report };
+}
+
+function fmt2_(x) {
+  try { return x.toFixed(2).replace(/\B(?=(\d{3})+(?!\d))/g, ","); } catch (e) { return String(x); }
+}
+
+/* ===================== 写出四张表 ===================== */
+function writeAlloc_(wb, F) {
+  var head = ["发票号码", "入库单号", "物料名称", "规格", "本次核销数量", "本次核销金额",
+              "入库单剩余未核销金额", "发票剩余未核销金额", "核销状态", "差异标记",
+              "业务类型", "匹配方式", "供货单位", "开票日期", "入库日期",
+              "发票行折扣标记", "所属发票行折让额", "入库单核销范围", "该单关联发票数"];
+  var arr = [head], i;
+  for (i = 0; i < F.rowsR.length; i++) arr.push(F.rowsR[i]);
+  var last = arr.length, tot = last + 1;
+  arr.push(["合计（" + F.rowsR.length + " 条）", "", "", "", "=SUM(E2:E" + last + ")", "=SUM(F2:F" + last + ")",
+            "", "", "", "", "", "", "", "", "", "", "", "", ""]);
+  dropSheet_(wb, "核销分配表");
+  var ws = newSheet_(wb, "核销分配表");
+  writeTable_(ws, arr, [0, 1]);
+  styleSheet_(ws, arr.length, head.length, { totalRow: tot, widths: [26, 18, 30, 26, 12, 14, 18, 18, 17, 17, 11, 16, 30, 12, 12, 20, 16, 16, 15] });
+  setFormats_(ws, arr.length, { 4: "#,##0.####", 5: "#,##0.00", 6: "#,##0.00", 7: "#,##0.00", 16: "#,##0.00", 18: "0" });
+  paintFlags_(ws, arr.length, head.length, { col: 9, red: "异常差异，人工核对", yellow: "尾差，正常", blue: "红冲冲销", blueCol: 10 });
+  hlDiscount_(ws, arr, 15);
+}
+
+function writeInv_(wb, F) {
+  var head = ["发票号码", "供货单位", "开票日期", "发票含税金额", "已核销金额", "剩余未核销金额",
+              "核销状态", "匹配入库单数", "关联入库单号", "核销物料行数", "发票物料行数", "差异标记", "关联模式",
+              "折扣标记", "折扣折让额", "发票折前金额", "关联入库单范围"];
+  var arr = [head], i;
+  for (i = 0; i < F.rowsI.length; i++) arr.push(F.rowsI[i]);
+  var last = arr.length, tot = last + 1;
+  arr.push(["合计（" + F.rowsI.length + " 张发票）", "", "", "=SUM(D2:D" + last + ")", "=SUM(E2:E" + last + ")",
+            "=SUM(F2:F" + last + ")", "", "", "", "", "", "", "",
+            "", "=SUM(O2:O" + last + ")", "=SUM(P2:P" + last + ")", ""]);
+  dropSheet_(wb, "按发票号汇总");
+  var ws = newSheet_(wb, "按发票号汇总");
+  writeTable_(ws, arr, [0, 8]);
+  styleSheet_(ws, arr.length, head.length, { totalRow: tot, widths: [26, 30, 12, 14, 14, 15, 17, 11, 60, 11, 11, 17, 13, 20, 14, 16, 18] });
+  setFormats_(ws, arr.length, { 3: "#,##0.00", 4: "#,##0.00", 5: "#,##0.00", 6: "0", 14: "#,##0.00", 15: "#,##0.00" });
+  paintFlags_(ws, arr.length, head.length, { col: 11, red: "异常差异，人工核对", yellow: "尾差，正常" });
+  hlDiscount_(ws, arr, 13);
+}
+
+function writeZG_(wb, F) {
+  var head = ["入库单号", "供货单位", "物料名称", "规格", "入库日期", "入库数量", "入库含税金额",
+              "已核销数量", "已核销金额", "剩余未核销金额", "核销进度", "状态", "差异标记", "商品编号", "金额口径"];
+  var arr = [head], i;
+  for (i = 0; i < F.rowsZ.length; i++) arr.push(F.rowsZ[i]);
+  var last = arr.length, tot = last + 1;
+  arr.push(["合计（" + F.rowsZ.length + " 个单元）", "", "", "", "",
+            "=SUM(F2:F" + last + ")", "=SUM(G2:G" + last + ")", "=SUM(H2:H" + last + ")",
+            "=SUM(I2:I" + last + ")", "=SUM(J2:J" + last + ")", "", "", "", "", ""]);
+  dropSheet_(wb, "暂估清单");
+  var ws = newSheet_(wb, "暂估清单");
+  writeTable_(ws, arr, [0, 13]);
+  styleSheet_(ws, arr.length, head.length, { totalRow: tot, widths: [18, 30, 30, 28, 12, 11, 14, 11, 13, 15, 10, 28, 17, 16, 22] });
+  setFormats_(ws, arr.length, { 5: "#,##0.####", 6: "#,##0.00", 7: "#,##0.####", 8: "#,##0.00", 9: "#,##0.00", 10: "0.0%" });
+  paintFlags_(ws, arr.length, head.length, { col: 12, red: "异常差异，人工核对" });
+}
+
+function writeDK_(wb, F) {
+  var head = ["发票号码", "供货单位", "物料名称", "规格", "开票日期", "发票数量", "发票含税金额",
+              "已核销数量", "已核销金额", "剩余未核销金额", "核销进度", "核销状态", "匹配方式", "备注",
+              "发票行折扣标记", "折扣折让额"];
+  var arr = [head], i;
+  for (i = 0; i < F.rowsD.length; i++) arr.push(F.rowsD[i]);
+  var last = arr.length, tot = last + 1;
+  arr.push(["合计（" + F.rowsD.length + " 行）", "", "", "", "",
+            "=SUM(F2:F" + last + ")", "=SUM(G2:G" + last + ")", "=SUM(H2:H" + last + ")",
+            "=SUM(I2:I" + last + ")", "=SUM(J2:J" + last + ")", "", "", "", "",
+            "", "=SUM(P2:P" + last + ")"]);
+  dropSheet_(wb, "多开票清单");
+  var ws = newSheet_(wb, "多开票清单");
+  writeTable_(ws, arr, [0]);
+  styleSheet_(ws, arr.length, head.length, { totalRow: tot, widths: [26, 30, 32, 30, 12, 11, 14, 11, 13, 15, 10, 17, 16, 46, 20, 14] });
+  setFormats_(ws, arr.length, { 5: "#,##0.####", 6: "#,##0.00", 7: "#,##0.####", 8: "#,##0.00", 9: "#,##0.00", 10: "0.0%", 15: "#,##0.00" });
+  paintFlags_(ws, arr.length, head.length, { col: 11, red: "异常差异，人工核对" });
+  hlDiscount_(ws, arr, 14);
+}
+
+/* 含折扣标记单元格刷浅青：连续行合并成段，避免逐格调用 */
+function hlDiscount_(ws, arr, col) {
+  var L = colLetter_(col + 1), st = -1, i;
+  for (i = 1; i <= arr.length; i++) {
+    var hit = i < arr.length && s_(arr[i][col]).indexOf("含折扣") >= 0;
+    if (hit && st < 0) st = i;
+    if (!hit && st >= 0) {
+      try { ws.Range(L + (st + 1) + ":" + L + i).Interior.Color = rgb(226, 240, 250); } catch (e) { }
+      st = -1;
+    }
+  }
+}
+
+/* 按标记列给整行刷底色：红=异常、黄=尾差、蓝=红冲（整列一次读取，避免逐格慢） */
+function paintFlags_(ws, nr, nc, opt) {
+  var col = opt.col;               // 1 基标记列
+  var flat = readCol_(ws, opt.col, nr);
+  var kindFlat = opt.blueCol ? readCol_(ws, opt.blueCol, nr) : null;
+  var red = 0, yellow = 0, blue = 0, i, v, kind;
+  for (i = 2; i <= nr; i++) {
+    v = flat ? s_(flat[i - 1]) : "";
+    kind = kindFlat ? s_(kindFlat[i - 1]) : "";
+    var color = 0;
+    if (v === opt.red || v === "异常差异，人工核对") color = rgb(255, 227, 227);
+    else if (opt.yellow && v === opt.yellow) color = rgb(255, 244, 214);
+    else if (opt.blue && kind === opt.blue) color = rgb(232, 241, 251);
+    if (color) {
+      try { ws.Range("A" + i).Resize(1, nc).Interior.Color = color; } catch (e3) { }
+      if (color === rgb(255, 227, 227)) red++; else if (color === rgb(255, 244, 214)) yellow++; else blue++;
+    }
+  }
+  return { red: red, yellow: yellow, blue: blue };
+}
+
+/* 读某列 1..nr 行 → 一维数组（0 基，下标 = 行号-1） */
+function readCol_(ws, col, nr) {
+  try {
+    var L = colLetter_(col);
+    var v = ws.Range(L + "1:" + L + nr).Value2;
+    if (v === null || v === undefined) return null;
+    if (typeof v === "object" && typeof v.length === "number") {
+      if (v.length > 0 && typeof v[0] === "object" && v[0] !== null) {
+        var flat = [];
+        for (var j = 0; j < v.length; j++) flat.push(v[j][0]);
+        return flat;
+      }
+      return v;
+    }
+    return [v];
+  } catch (e) { return null; }
+}
+
+/* ========================= 提示（双通道） ========================= */
+function say(msg) {
+  var txt = String(msg), popped = false;
+  try { alert(txt); popped = true; } catch (e) { }
+  if (!popped) {
+    try {
+      var wb = Application.ActiveWorkbook, ws = null, i;
+      for (i = 1; i <= wb.Worksheets.Count; i++) {
+        if (wb.Worksheets.Item(i).Name === "统计日志") ws = wb.Worksheets.Item(i);
+      }
+      if (!ws) { ws = wb.Worksheets.Add(); ws.Name = "统计日志"; }
+      var r = ws.UsedRange.Rows.Count + 1;
+      ws.Cells(r, 1).Value2 = "" + new Date();
+      ws.Cells(r, 2).Value2 = txt;
+    } catch (e2) { }
+  }
+  try { Application.StatusBar = txt.split("\n")[0]; } catch (e3) { }
+}
+
+/* ========================= 基础工具 ========================= */
+function rgb(r, g, b) { return r + g * 256 + b * 65536; }
+
+function s_(v) {
+  if (v === null || v === undefined) return "";
+  if (v instanceof Date) return ymd_(v);
+  return String(v).replace(/^\s+|\s+$/g, "");
+}
+
+function ymd_(d) {
+  var m = d.getMonth() + 1, dd = d.getDate();
+  return d.getFullYear() + "-" + (m < 10 ? "0" + m : m) + "-" + (dd < 10 ? "0" + dd : dd);
+}
+
+function dateStr_(v) {
+  if (v === null || v === undefined || v === "") return "";
+  if (v instanceof Date) return ymd_(v);
+  if (typeof v === "number" && v > 20000 && v < 80000) {
+    var d = new Date(Math.round((v - 25569) * 86400000));
+    return isNaN(d.getTime()) ? String(v) : ymd_(new Date(d.getTime() + d.getTimezoneOffset() * 60000));
+  }
+  return s_(v);
+}
+
+function n_(v) {
+  if (v === null || v === undefined || v === "") return 0;
+  if (typeof v === "number") return isFinite(v) ? v : 0;
+  var t = String(v).replace(/[,，\s]/g, "").replace(/[¥￥元]/g, "");
+  var x = parseFloat(t);
+  return isNaN(x) ? 0 : x;
+}
+
+function colLetter_(n) {
+  var s = "";
+  while (n > 0) { var m = (n - 1) % 26; s = String.fromCharCode(65 + m) + s; n = Math.floor((n - 1) / 26); }
+  return s;
+}
+
+function listSheets_(wb) {
+  var a = [];
+  for (var i = 1; i <= wb.Worksheets.Count; i++) a.push(wb.Worksheets.Item(i).Name);
+  return a.join("、");
+}
+
+function getSheet_(wb, name) {
+  try { return wb.Worksheets.Item(name); }
+  catch (e) { throw new Error("找不到工作表【" + name + "】。当前工作簿有：" + listSheets_(wb)); }
+}
+
+/* 读整表 → { hdr, rows, idx, ncol }，全部 0 基 */
+function sheetData_(ws) {
+  var ur = ws.UsedRange;
+  var nr = ur.Rows.Count, nc = ur.Columns.Count;
+  var v = ur.Value2;
+  if (nr < 1 || nc < 1) throw new Error("工作表【" + ws.Name + "】是空的");
+
+  var grid, j, i;
+  if (v !== null && v !== undefined && typeof v === "object" && typeof v.length === "number") {
+    if (v.length > 0 && typeof v[0] === "object" && v[0] !== null && typeof v[0].length === "number") {
+      grid = v;
+    } else if (nr === 1) {
+      grid = [v];
+    } else if (nc === 1) {
+      grid = [];
+      for (j = 0; j < v.length; j++) grid.push([v[j]]);
+    } else {
+      grid = [v];
+    }
+  } else {
+    grid = [[v]];
+  }
+
+  var ncol = (grid[0] && typeof grid[0].length === "number") ? grid[0].length : nc;
+  var hdr = [];
+  for (j = 0; j < ncol; j++) hdr.push(s_(grid[0][j]));
+
+  var idx = {};
+  for (j = 0; j < hdr.length; j++) if (hdr[j] !== "" && idx[hdr[j]] === undefined) idx[hdr[j]] = j;
+
+  var rows = [];
+  for (i = 1; i < grid.length; i++) {
+    var src = grid[i];
+    if (src === null || src === undefined || typeof src.length !== "number") src = [src];
+    var row = [], empty = true;
+    for (j = 0; j < ncol; j++) {
+      var x = (j < src.length) ? src[j] : null;
+      row.push(x);
+      if (x !== null && x !== undefined && s_(x) !== "") empty = false;
+    }
+    if (!empty) rows.push(row);
+  }
+  return { hdr: hdr, rows: rows, idx: idx, ncol: ncol };
+}
+
+function col_(data, names, sheetName, required) {
+  for (var i = 0; i < names.length; i++) {
+    if (data.idx[names[i]] !== undefined) return data.idx[names[i]];
+  }
+  if (required) {
+    throw new Error("【" + sheetName + "】缺少列【" + names.join("】或【") +
+      "】。该表实际列名：" + data.hdr.join("、"));
+  }
+  return -1;
+}
+
+function cell_(row, c) { return (c >= 0 && c < row.length) ? row[c] : null; }
+
+/* ========================= 写表与样式 ========================= */
+function dropSheet_(wb, name) {
+  for (var i = wb.Worksheets.Count; i >= 1; i--) {
+    if (wb.Worksheets.Item(i).Name === name) { try { wb.Worksheets.Item(i).Delete(); } catch (e) { } }
+  }
+}
+
+function newSheet_(wb, name) {
+  var ws = null;
+  try { ws = wb.Worksheets.Add(null, wb.Worksheets.Item(wb.Worksheets.Count)); }
+  catch (e) { ws = wb.Worksheets.Add(); try { ws.Move(null, wb.Worksheets.Item(wb.Worksheets.Count)); } catch (e2) { } }
+  ws.Name = name;
+  return ws;
+}
+
+function writeTable_(ws, arr, textCols) {
+  var nr = arr.length, nc = arr[0].length, i;
+  /* 发票号码等长数字串：先设文本格式再写，否则会被转成数值显示成 2.64471E+19 */
+  if (textCols && textCols.length) {
+    for (i = 0; i < textCols.length; i++) {
+      var L0 = colLetter_(textCols[i] + 1);
+      try { ws.Range(L0 + "2:" + L0 + nr).NumberFormat = "@"; }
+      catch (e0) {
+        try { ws.Range(L0 + "2:" + L0 + nr).NumberFormatLocal = "@"; } catch (e1) { }
+      }
+    }
+  }
+  ws.Range("A1").Resize(nr, nc).Value2 = arr;
+  if (textCols && textCols.length) fixTextCols_(ws, arr, textCols);
+  return { rows: nr, cols: nc };
+}
+
+/* 写后回读：仍被宿主转成数值的格子逐格按文本重写 */
+function fixTextCols_(ws, arr, textCols) {
+  var nr = arr.length, i, r;
+  for (i = 0; i < textCols.length; i++) {
+    var ci = textCols[i], L = colLetter_(ci + 1), back = null;
+    try { back = ws.Range(L + "2:" + L + nr).Value2; } catch (e) { continue; }
+    for (r = 1; r < nr; r++) {
+      var want = s_(arr[r][ci]);
+      if (!want) continue;
+      var got = "";
+      try {
+        if (back && back[r - 1] !== undefined && back[r - 1] !== null) {
+          got = s_(back[r - 1][0] !== undefined ? back[r - 1][0] : back[r - 1]);
+        }
+      } catch (e2) { got = ""; }
+      if (got === want) continue;
+      try {
+        var cell = ws.Range(L + (r + 1));
+        try { cell.NumberFormat = "@"; } catch (e3) {
+          try { cell.NumberFormatLocal = "@"; } catch (e4) { }
+        }
+        cell.Value2 = want;
+        if (s_(cell.Value2) !== want) {
+          cell.Value2 = "'" + want;                       /* 最后一招：撇号前缀 */
+          if (s_(cell.Value2) !== want) cell.Value2 = want;  /* 撇号被当正文，回退 */
+        }
+      } catch (e5) { }
+    }
+  }
+}
+
+function setFormats_(ws, nr, fmts) {
+  for (var k in fmts) {
+    if (!fmts.hasOwnProperty(k)) continue;
+    var c = parseInt(k, 10) + 1;
+    var L = colLetter_(c);
+    try { ws.Range(L + "1:" + L + nr).NumberFormat = fmts[k]; } catch (e) { }
+  }
+}
+
+function styleSheet_(ws, nr, nc, opt) {
+  try {
+    var hdr = ws.Range("A1").Resize(1, nc);
+    hdr.Interior.Color = rgb(31, 78, 121);
+    hdr.Font.Color = rgb(255, 255, 255);
+    hdr.Font.Bold = true;
+    hdr.Font.Size = 9;
+    hdr.HorizontalAlignment = -4108;
+    hdr.VerticalAlignment = -4108;
+    hdr.WrapText = true;
+  } catch (e) { }
+
+  try {
+    var body = ws.Range("A1").Resize(nr, nc);
+    body.Font.Size = 9;
+    body.VerticalAlignment = -4108;
+    body.Borders.LineStyle = 1;
+    body.Borders.Color = rgb(191, 191, 191);
+  } catch (e2) { }
+
+  if (opt && opt.totalRow) {
+    try {
+      var tr = ws.Range("A" + opt.totalRow).Resize(1, nc);
+      tr.Font.Bold = true;
+      tr.Interior.Color = rgb(221, 235, 247);
+    } catch (e3) { }
+  }
+  if (opt && opt.widths) {
+    for (var i = 0; i < opt.widths.length; i++) {
+      try { ws.Columns(i + 1).ColumnWidth = opt.widths[i]; } catch (e4) { }
+    }
+  }
+  try { ws.Rows(1).RowHeight = 30; } catch (e5) { }
+  try {
+    ws.Activate(); ws.Range("A2").Select();
+    Application.ActiveWindow.FreezePanes = true;
+  } catch (e6) { }
+  try { ws.Range("A1:" + colLetter_(nc) + (nr - ((opt && opt.totalRow) ? 1 : 0))).AutoFilter(); } catch (e7) { }
+}
